@@ -136,120 +136,120 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 
 			$price = round( floatval( $price ) * 100 );
 
-				$send_params = array(
-					'success_callback' => add_query_arg(
-						array(
-							'chip_tour_master' => 'callback_room_flow',
-							'tid'              => $tid,
-							'timestamp'        => $timestamp,
-						),
-						site_url( '/' )
-					),
-					'success_redirect' => add_query_arg(
-						array(
-							'chip_tour_master' => 'redirect_room_flow',
-							'tid'              => $tid,
-							'timestamp'        => $timestamp,
-						),
-						site_url( '/' )
-					),
-					'failure_redirect' => tourmaster_get_template_url( 'room-payment' ),
-					'cancel_redirect'  => tourmaster_get_template_url( 'room-payment' ),
-					'creator_agent'    => 'TourMaster: ' . CTM_MODULE_VERSION,
-					'reference'        => $tid,
-					'platform'         => 'api', // traveltour.
-					'brand_id'         => $brand_id,
-					'client'           => array(
-						'email'     => $contact_info['email'],
-						'full_name' => substr( $contact_info['first_name'] . ' ' . $contact_info['last_name'], 0, 30 ),
-					),
-					'purchase'         => array(
-						'currency' => $currency_code,
-						'products' => array(
-							array(
-								'name'  => substr( 'Room booking: #' . $order->id, 0, 256 ),
-								'price' => $price,
-							),
-						),
-					),
-				);
-
-				// Add payment method whitelist if specified
-				if ( ! empty( $payment_method_whitelist ) ) {
-					$send_params['payment_method_whitelist'] = $payment_method_whitelist;
-				}
-
-				$process_fee = trim( tourmaster_get_option( 'room_payment', $method_key . '-processing-fee', 0 ) );
-				$process_fee = absint( wp_unslash( $process_fee ) );
-
-				if ( $process_fee > 0 ) {
-					$send_params['purchase']['products'][] = array(
-						'name'  => esc_html__( 'Processing Fee', 'chip-for-tour-master' ),
-						'price' => round( $process_fee ),
-					);
-				}
-
-				$send_params = apply_filters( 'tourmaster_chip_payment_send_params_room', $send_params, $tid );
-
-				$chip     = new Chip_Travel_Tour_API( $secret_key, $brand_id );
-				$purchase = $chip->create_payment( $send_params );
-
-				if ( ! array_key_exists( 'id', $purchase ) ) {
-					return sprintf( esc_html__( 'Failed to create purchase. %s', 'chip-for-tour-master' ), wp_json_encode( $purchase, JSON_PRETTY_PRINT ) );
-				}
-
-				$payment_info = array(
-					'id'             => $purchase['id'],
-					'amount'         => $price / 100,
-					'transaction_id' => $purchase['id'] . '-pending',
-					'payment_method' => 'CHIP',
-					'payment_status' => $purchase['status'],
-					'timestamp'      => $timestamp,
-					'method_key'     => $method_key, // Store the method key for status updates
-				);
-
-				// Cancel superseded unpaid CHIP attempts so they cannot be paid
-				// twice, while keeping their entries for late callbacks.
-				foreach ( $payment_infos as $existing_info ) {
-					if ( is_array( $existing_info )
-						&& isset( $existing_info['payment_method'], $existing_info['id'] )
-						&& 'CHIP' === $existing_info['payment_method']
-						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
-						$chip->cancel_payment( $existing_info['id'] );
-					}
-				}
-
-				$payment_infos[] = $payment_info;
-
-				$wpdb->update(
-					"{$wpdb->prefix}tourmaster_room_order",
+			$send_params = array(
+				'success_callback' => add_query_arg(
 					array(
-						'payment_info' => wp_json_encode( $payment_infos ),
+						'chip_tour_master' => 'callback_room_flow',
+						'tid'              => $tid,
+						'timestamp'        => $timestamp,
 					),
-					array( 'id' => $tid ),
-					array( '%s' ),
-					array( '%d' )
+					site_url( '/' )
+				),
+				'success_redirect' => add_query_arg(
+					array(
+						'chip_tour_master' => 'redirect_room_flow',
+						'tid'              => $tid,
+						'timestamp'        => $timestamp,
+					),
+					site_url( '/' )
+				),
+				'failure_redirect' => tourmaster_get_template_url( 'room-payment' ),
+				'cancel_redirect'  => tourmaster_get_template_url( 'room-payment' ),
+				'creator_agent'    => 'TourMaster: ' . CTM_MODULE_VERSION,
+				'reference'        => $tid,
+				'platform'         => 'api', // traveltour.
+				'brand_id'         => $brand_id,
+				'client'           => array(
+					'email'     => $contact_info['email'],
+					'full_name' => substr( $contact_info['first_name'] . ' ' . $contact_info['last_name'], 0, 30 ),
+				),
+				'purchase'         => array(
+					'currency' => $currency_code,
+					'products' => array(
+						array(
+							'name'  => substr( 'Room booking: #' . $order->id, 0, 256 ),
+							'price' => $price,
+						),
+					),
+				),
+			);
+
+			// Add payment method whitelist if specified
+			if ( ! empty( $payment_method_whitelist ) ) {
+				$send_params['payment_method_whitelist'] = $payment_method_whitelist;
+			}
+
+			$process_fee = trim( tourmaster_get_option( 'room_payment', $method_key . '-processing-fee', 0 ) );
+			$process_fee = absint( wp_unslash( $process_fee ) );
+
+			if ( $process_fee > 0 ) {
+				$send_params['purchase']['products'][] = array(
+					'name'  => esc_html__( 'Processing Fee', 'chip-for-tour-master' ),
+					'price' => round( $process_fee ),
 				);
+			}
 
-				ob_start();
-				?>
-				<div class="gdlr-core-purchase-form">
-					<div class="gdlr-core-purchase-form-title">
-						<?php esc_html_e( 'Redirecting to payment page...', 'chip-for-tour-master' ); ?>
-					</div>
-					<div class="gdlr-core-purchase-form-content">
-						<?php esc_html_e( 'Please wait while we redirect you to the payment page.', 'chip-for-tour-master' ); ?>
-					</div>
-					<script type="text/javascript">
-						window.location.href = <?php echo wp_json_encode( esc_url_raw( $purchase['checkout_url'] ) ); ?>;
-					</script>
-				<?php
-				$ret = ob_get_contents();
-				ob_end_clean();
+			$send_params = apply_filters( 'tourmaster_chip_payment_send_params_room', $send_params, $tid );
 
-				chip_tm_release_lock( $lock );
+			$chip     = new Chip_Travel_Tour_API( $secret_key, $brand_id );
+			$purchase = $chip->create_payment( $send_params );
 
-				return $ret;
+			if ( ! array_key_exists( 'id', $purchase ) ) {
+				return sprintf( esc_html__( 'Failed to create purchase. %s', 'chip-for-tour-master' ), wp_json_encode( $purchase, JSON_PRETTY_PRINT ) );
+			}
+
+			$payment_info = array(
+				'id'             => $purchase['id'],
+				'amount'         => $price / 100,
+				'transaction_id' => $purchase['id'] . '-pending',
+				'payment_method' => 'CHIP',
+				'payment_status' => $purchase['status'],
+				'timestamp'      => $timestamp,
+				'method_key'     => $method_key, // Store the method key for status updates
+			);
+
+			// Cancel superseded unpaid CHIP attempts so they cannot be paid
+			// twice, while keeping their entries for late callbacks.
+			foreach ( $payment_infos as $existing_info ) {
+				if ( is_array( $existing_info )
+					&& isset( $existing_info['payment_method'], $existing_info['id'] )
+					&& 'CHIP' === $existing_info['payment_method']
+					&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+					$chip->cancel_payment( $existing_info['id'] );
+				}
+			}
+
+			$payment_infos[] = $payment_info;
+
+			$wpdb->update(
+				"{$wpdb->prefix}tourmaster_room_order",
+				array(
+					'payment_info' => wp_json_encode( $payment_infos ),
+				),
+				array( 'id' => $tid ),
+				array( '%s' ),
+				array( '%d' )
+			);
+
+			ob_start();
+			?>
+			<div class="gdlr-core-purchase-form">
+				<div class="gdlr-core-purchase-form-title">
+					<?php esc_html_e( 'Redirecting to payment page...', 'chip-for-tour-master' ); ?>
+				</div>
+				<div class="gdlr-core-purchase-form-content">
+					<?php esc_html_e( 'Please wait while we redirect you to the payment page.', 'chip-for-tour-master' ); ?>
+				</div>
+				<script type="text/javascript">
+					window.location.href = <?php echo wp_json_encode( esc_url_raw( $purchase['checkout_url'] ) ); ?>;
+				</script>
+			<?php
+			$ret = ob_get_contents();
+			ob_end_clean();
+
+			chip_tm_release_lock( $lock );
+
+			return $ret;
 		}
 	}
 }
