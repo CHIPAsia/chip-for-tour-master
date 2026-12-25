@@ -1,56 +1,5 @@
 <?php
 
-if ( ! function_exists( 'chip_tm_room_has_pending_payment' ) ) {
-	/**
-	 * Whether a room order has a recent unpaid CHIP payment attempt.
-	 *
-	 * @param mixed $payment_infos Decoded payment_info.
-	 * @return bool
-	 */
-	function chip_tm_room_has_pending_payment( $payment_infos ) {
-		if ( ! is_array( $payment_infos ) ) {
-			return false;
-		}
-		$cutoff = time() - 900;
-		foreach ( $payment_infos as $payment_info ) {
-			if ( empty( $payment_info['payment_method'] ) || 'CHIP' !== $payment_info['payment_method'] ) {
-				continue;
-			}
-			if ( isset( $payment_info['payment_status'] ) && 'paid' === $payment_info['payment_status'] ) {
-				continue;
-			}
-			if ( ! empty( $payment_info['timestamp'] ) && (int) $payment_info['timestamp'] >= $cutoff ) {
-				return true;
-			}
-		}
-		return false;
-	}
-}
-
-if ( ! function_exists( 'chip_tm_room_remove_stale_pending_payments' ) ) {
-	/**
-	 * Remove unpaid CHIP payment_info entries before appending a new attempt.
-	 *
-	 * @param mixed $payment_infos Decoded payment_info.
-	 * @return array
-	 */
-	function chip_tm_room_remove_stale_pending_payments( $payment_infos ) {
-		if ( ! is_array( $payment_infos ) ) {
-			return array();
-		}
-		return array_values(
-			array_filter(
-				$payment_infos,
-				function ( $payment_info ) {
-					return ! ( isset( $payment_info['payment_method'], $payment_info['payment_status'] )
-						&& 'CHIP' === $payment_info['payment_method']
-						&& 'paid' !== $payment_info['payment_status'] );
-				}
-			)
-		);
-	}
-}
-
 add_filter( 'goodlayers_room_chip_payment_form', 'chip_create_purchase_room', 10, 3 );
 
 // Add AJAX handlers for new room payment methods
@@ -127,6 +76,11 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 		if ( ! empty( $tid ) ) {
 			// prepare data.
 
+			$lock = chip_tm_acquire_lock( 'room_' . $tid );
+			if ( '' === $lock ) {
+				return esc_html__( 'A payment is already being created for this booking. Please try again.', 'chip-for-tour-master' );
+			}
+
 			$form            = stripslashes_deep( $_POST['form'] );
 			$pay_full_amount = empty( $form['pay_full_amount'] ) ? false : true;
 
@@ -139,23 +93,23 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 			$order         = $wpdb->get_row( $sql );
 			$contact_info  = json_decode( $order->contact_info, true );
 			$payment_infos = empty( $order->payment_info ) ? array() : json_decode( $order->payment_info, true );
+			$payment_infos = tourmaster_payment_info_format( $payment_infos, $order->order_status );
 
-			if ( chip_tm_room_has_pending_payment( $payment_infos ) ) {
+			if ( chip_tm_has_pending_payment( $payment_infos ) ) {
 				return esc_html__( 'A payment is already in progress for this booking. Please wait before trying again.', 'chip-for-tour-master' );
 			}
 
+			$paid_payment_infos = chip_tm_paid_payment_infos( $payment_infos );
+
 			$price = $order->total_price;
 			if ( empty( $pay_full_amount ) ) {
-				$deposit_info = tourmaster_room_get_deposit_info( $price, $payment_infos );
+				$deposit_info = tourmaster_room_get_deposit_info( $price, $paid_payment_infos );
 				if ( ! empty( $deposit_info['deposit_amount'] ) ) {
 					$price = $deposit_info['deposit_amount'];
 				}
 			} else {
 				$paid_amount = 0;
-				foreach ( $payment_infos as $payment_info ) {
-					if ( empty( $payment_info['payment_status'] ) || 'paid' !== $payment_info['payment_status'] ) {
-						continue;
-					}
+				foreach ( $paid_payment_infos as $payment_info ) {
 					$paid_amount += empty( $payment_info['amount'] ) ? 0 : floatval( $payment_info['amount'] );
 				}
 				$price = $price - $paid_amount;
@@ -254,10 +208,8 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 					'method_key'     => $method_key, // Store the method key for status updates
 				);
 
-				// get old payment info
-				$payment_infos   = json_decode( $order->payment_info, true );
-				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $order->order_status );
-				$payment_infos   = chip_tm_room_remove_stale_pending_payments( $payment_infos );
+				// Keep superseded attempts in payment_info so a late callback or
+				// redirect can still match its timestamp and record the payment.
 				$payment_infos[] = $payment_info;
 
 				$wpdb->update(
@@ -280,7 +232,7 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 						<?php esc_html_e( 'Please wait while we redirect you to the payment page.', 'chip-for-tour-master' ); ?>
 					</div>
 					<script type="text/javascript">
-						window.location.href = '<?php echo esc_js( $purchase['checkout_url'] ); ?>';
+						window.location.href = <?php echo wp_json_encode( esc_url_raw( $purchase['checkout_url'] ) ); ?>;
 					</script>
 				<?php
 				$ret = ob_get_contents();
