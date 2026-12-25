@@ -67,7 +67,17 @@ if ( ! function_exists( 'chip_tm_acquire_lock' ) ) {
 		$name = 'chip_tm_' . substr( md5( (string) $key ), 0, 40 );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', $name, 5 ) );
-		return '1' === (string) $result ? $name : '';
+		if ( '1' !== (string) $result ) {
+			return '';
+		}
+
+		register_shutdown_function(
+			static function () use ( $name ) {
+				chip_tm_release_lock( $name );
+			}
+		);
+
+		return $name;
 	}
 }
 
@@ -953,7 +963,14 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 						&& isset( $existing_info['payment_method'], $existing_info['id'] )
 						&& 'CHIP' === $existing_info['payment_method']
 						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
-						$chip->cancel_payment( $existing_info['id'] );
+						$existing_method_key = isset( $existing_info['method_key'] ) ? $existing_info['method_key'] : 'chip';
+						$existing_secret_key = trim( tourmaster_get_option( 'payment', $existing_method_key . '-secret-key', '' ) );
+						$existing_brand_id   = trim( tourmaster_get_option( 'payment', $existing_method_key . '-brand-id', '' ) );
+						$existing_chip       = new Chip_Travel_Tour_API( $existing_secret_key, $existing_brand_id );
+						$cancel_result       = $existing_chip->cancel_payment( $existing_info['id'] );
+						if ( ! is_array( $cancel_result ) || ! empty( $cancel_result['errors'] ) ) {
+							continue;
+						}
 					}
 				}
 
@@ -1162,7 +1179,14 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 						&& isset( $existing_info['payment_method'], $existing_info['id'] )
 						&& 'CHIP' === $existing_info['payment_method']
 						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
-						$chip->cancel_payment( $existing_info['id'] );
+						$existing_method_key = isset( $existing_info['method_key'] ) ? $existing_info['method_key'] : 'chip';
+						$existing_secret_key = trim( tourmaster_get_option( 'payment', $existing_method_key . '-secret-key', '' ) );
+						$existing_brand_id   = trim( tourmaster_get_option( 'payment', $existing_method_key . '-brand-id', '' ) );
+						$existing_chip       = new Chip_Travel_Tour_API( $existing_secret_key, $existing_brand_id );
+						$cancel_result       = $existing_chip->cancel_payment( $existing_info['id'] );
+						if ( ! is_array( $cancel_result ) || ! empty( $cancel_result['errors'] ) ) {
+							continue;
+						}
 					}
 				}
 
@@ -1301,12 +1325,6 @@ function chip_callback_status_update() {
 	$tid = sanitize_text_field( wp_unslash( $_GET['tid'] ) );
 	$tid = absint( $tid );
 
-	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
-	if ( '' === $lock ) {
-		status_header( 503 );
-		exit( 'Retry' );
-	}
-
 	$booking_data = tourmaster_get_booking_data( array( 'id' => $tid ), array( 'single' => true ) );
 
 	if ( 'online-paid' === $booking_data->order_status ) {
@@ -1356,6 +1374,42 @@ function chip_callback_status_update() {
 
 	if ( openssl_verify( $content, base64_decode( $_SERVER['HTTP_X_SIGNATURE'] ), $public_key, 'sha256WithRSAEncryption' ) != 1 ) {
 		exit( 'Invalid signature' );
+	}
+
+	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
+
+	// Re-read under the lock so a concurrent purchase creation cannot be
+	// overwritten by this callback's snapshot.
+	$booking_data = tourmaster_get_booking_data( array( 'id' => $tid ), array( 'single' => true ) );
+	if ( 'online-paid' === $booking_data->order_status ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_infos = json_decode( $booking_data->payment_info, true );
+	if ( empty( $payment_infos ) || ! is_array( $payment_infos ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_info = array();
+	foreach ( $payment_infos as $pinfo ) {
+		if ( ! is_array( $pinfo ) || empty( $pinfo['transaction_id'] ) || empty( $pinfo['payment_method'] ) ) {
+			continue;
+		}
+		if ( absint( $_GET['timestamp'] ) === $pinfo['timestamp'] ) {
+			$payment_info = $pinfo;
+			break;
+		}
+	}
+
+	if ( empty( $payment_info ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
 	}
 
 	$purchase = json_decode( $content, true );

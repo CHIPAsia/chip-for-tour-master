@@ -215,7 +215,14 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 					&& isset( $existing_info['payment_method'], $existing_info['id'] )
 					&& 'CHIP' === $existing_info['payment_method']
 					&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
-					$chip->cancel_payment( $existing_info['id'] );
+					$existing_method_key = isset( $existing_info['method_key'] ) ? $existing_info['method_key'] : 'chip';
+					$existing_secret_key = trim( tourmaster_get_option( 'room_payment', $existing_method_key . '-secret-key', '' ) );
+					$existing_brand_id   = trim( tourmaster_get_option( 'room_payment', $existing_method_key . '-brand-id', '' ) );
+					$existing_chip       = new Chip_Travel_Tour_API( $existing_secret_key, $existing_brand_id );
+					$cancel_result       = $existing_chip->cancel_payment( $existing_info['id'] );
+					if ( ! is_array( $cancel_result ) || ! empty( $cancel_result['errors'] ) ) {
+						continue;
+					}
 				}
 			}
 
@@ -347,12 +354,6 @@ function chip_callback_room_status_update() {
 	$tid = preg_replace( '/[^0-9]/', '', $_GET['tid'] );
 	$tid = absint( $tid );
 
-	$lock = chip_tm_acquire_lock( 'room_' . $tid );
-	if ( '' === $lock ) {
-		status_header( 503 );
-		exit( 'Retry' );
-	}
-
 	global $wpdb;
 	$sql   = "SELECT id, contact_info, total_price, payment_info, currency, order_status FROM {$wpdb->prefix}tourmaster_room_order ";
 	$sql  .= $wpdb->prepare( 'WHERE id = %d', $tid );
@@ -403,6 +404,46 @@ function chip_callback_room_status_update() {
 
 	if ( openssl_verify( $content, base64_decode( $_SERVER['HTTP_X_SIGNATURE'] ), $public_key, 'sha256WithRSAEncryption' ) != 1 ) {
 		exit( 'Invalid signature' );
+	}
+
+	$lock = chip_tm_acquire_lock( 'room_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
+
+	// Re-read under the lock so a concurrent purchase creation cannot be
+	// overwritten by this callback's snapshot.
+	global $wpdb;
+	$sql   = "SELECT id, contact_info, total_price, payment_info, currency, order_status FROM {$wpdb->prefix}tourmaster_room_order ";
+	$sql  .= $wpdb->prepare( 'WHERE id = %d', $tid );
+	$order = $wpdb->get_row( $sql );
+
+	if ( 'online-paid' === $order->order_status ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_infos = json_decode( $order->payment_info, true );
+	if ( empty( $payment_infos ) || ! is_array( $payment_infos ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_info = array();
+	foreach ( $payment_infos as $pinfo ) {
+		if ( ! is_array( $pinfo ) || empty( $pinfo['transaction_id'] ) || empty( $pinfo['payment_method'] ) ) {
+			continue;
+		}
+		if ( absint( $_GET['timestamp'] ) == $pinfo['timestamp'] ) {
+			$payment_info = $pinfo;
+			break;
+		}
+	}
+
+	if ( empty( $payment_info ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
 	}
 
 	$purchase = json_decode( $content, true );
