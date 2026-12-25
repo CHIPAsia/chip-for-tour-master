@@ -2,8 +2,8 @@
 Contributors: chipasia, wanzulnet, amirulazreen
 Tags: chip
 Requires at least: 6.1
-Tested up to: 6.8
-Stable tag: 1.1.0
+Tested up to: 7.2
+Stable tag: 1.1.1
 Requires PHP: 8.1
 License: GPLv3
 License URI: http://www.gnu.org/licenses/gpl-3.0.html
@@ -27,6 +27,12 @@ This plugin will enable your Tour Master site to be integrated with CHIP as per 
 * Will be added later
 
 == Changelog ==
+
+= 1.1.1 - 2026-12-25 =
+* Security - Bind signed callbacks to the stored purchase id and reject mismatched purchases.
+* Security - Serialize booking and room checkout/callback updates with per-order locks, and cancel superseded attempts with their own credentials.
+* Security - Require MYR for room checkout, validate positive prices, and JSON-encode the checkout URL.
+* Fixed - Compute room payment totals from paid entries only and keep superseded attempts matchable for late callbacks.
 
 = 1.1.0 - 2025-07-28 =
 * New - Added support for multiple CHIP payment methods (FPX, FPX Corporate, Card, E-Wallet, Atome, DuitNow QR)
