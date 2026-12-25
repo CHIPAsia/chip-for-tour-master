@@ -44,3 +44,7 @@ Example as follows:
 ## Other
 
 Facebook: [Merchants & DEV Community](https://www.facebook.com/groups/3210496372558088)
+
+## Changelog
+
+See [changelog.txt](./changelog.txt) for the full history.
