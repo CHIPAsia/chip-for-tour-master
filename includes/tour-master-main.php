@@ -1,5 +1,103 @@
 <?php
 
+if ( ! function_exists( 'chip_tm_has_pending_payment' ) ) {
+	/**
+	 * Whether a booking already has a recent unpaid CHIP payment attempt.
+	 *
+	 * @param mixed $payment_infos Normalized payment_info.
+	 * @return bool
+	 */
+	function chip_tm_has_pending_payment( $payment_infos ) {
+		if ( ! is_array( $payment_infos ) ) {
+			return false;
+		}
+		// Legacy single payment_info may be an associative array.
+		if ( isset( $payment_infos['payment_method'] ) ) {
+			$payment_infos = array( $payment_infos );
+		}
+		$cutoff = time() - 900;
+		foreach ( $payment_infos as $payment_info ) {
+			if ( ! is_array( $payment_info ) || empty( $payment_info['payment_method'] ) || 'CHIP' !== $payment_info['payment_method'] ) {
+				continue;
+			}
+			if ( isset( $payment_info['payment_status'] ) && 'paid' === $payment_info['payment_status'] ) {
+				continue;
+			}
+			if ( ! empty( $payment_info['timestamp'] ) && (int) $payment_info['timestamp'] >= $cutoff ) {
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+if ( ! function_exists( 'chip_tm_paid_payment_infos' ) ) {
+	/**
+	 * Returns only the paid entries from a normalized payment_info array.
+	 *
+	 * @param mixed $payment_infos Normalized payment_info.
+	 * @return array
+	 */
+	function chip_tm_paid_payment_infos( $payment_infos ) {
+		if ( ! is_array( $payment_infos ) ) {
+			return array();
+		}
+		return array_values(
+			array_filter(
+				$payment_infos,
+				function ( $payment_info ) {
+					return is_array( $payment_info )
+						&& isset( $payment_info['payment_status'] )
+						&& 'paid' === $payment_info['payment_status'];
+				}
+			)
+		);
+	}
+}
+
+if ( ! function_exists( 'chip_tm_acquire_lock' ) ) {
+	/**
+	 * Serializes purchase creation per booking/room order for the request.
+	 *
+	 * @param string $key Booking or room order identifier.
+	 * @return string Lock name, or empty string when the lock was not acquired.
+	 */
+	function chip_tm_acquire_lock( $key ) {
+		global $wpdb;
+		$name = 'chip_tm_' . substr( md5( (string) $key ), 0, 40 );
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$result = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK( %s, %d )', $name, 5 ) );
+		if ( '1' !== (string) $result ) {
+			return '';
+		}
+
+		register_shutdown_function(
+			static function () use ( $name ) {
+				chip_tm_release_lock( $name );
+			}
+		);
+
+		return $name;
+	}
+}
+
+if ( ! function_exists( 'chip_tm_release_lock' ) ) {
+	/**
+	 * Releases a named lock acquired by chip_tm_acquire_lock().
+	 *
+	 * @param string $name Lock name.
+	 * @return void
+	 */
+	function chip_tm_release_lock( $name ) {
+		if ( '' === (string) $name ) {
+			return;
+		}
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $name ) );
+	}
+}
+
 // add_filter( 'goodlayers_credit_card_payment_gateway_options', 'chip_pg_options' );
 if ( ! function_exists( 'chip_pg_options' ) ) {
 	function chip_pg_options( $options ) {
@@ -739,6 +837,13 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 			$tid = absint( $tid );
 			// prepare data.
 
+			$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+			if ( '' === $lock ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already being created for this booking. Please try again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
+
 			$secret_key = trim( tourmaster_get_option( 'payment', 'chip-secret-key', '' ) );
 			$brand_id   = trim( tourmaster_get_option( 'payment', 'chip-brand-id', '' ) );
 
@@ -749,6 +854,12 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 			$currency_code = strtoupper( tourmaster_get_option( 'general', 'currency-code', 'USD' ) );
 
 			$t_data = apply_filters( 'goodlayers_payment_get_transaction_data', array(), $_POST['tid'], array( 'currency', 'price', 'email' ) );
+
+			if ( chip_tm_has_pending_payment( tourmaster_payment_info_format( json_decode( $booking_data->payment_info, true ), $booking_data->order_status ) ) ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already in progress for this booking. Please wait before trying again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
 
 			$price = '';
 			if ( $t_data['price']['deposit-price'] ) {
@@ -846,6 +957,23 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+
+				foreach ( $payment_infos as $existing_info ) {
+					if ( is_array( $existing_info )
+						&& isset( $existing_info['payment_method'], $existing_info['id'] )
+						&& 'CHIP' === $existing_info['payment_method']
+						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+						$existing_method_key = isset( $existing_info['method_key'] ) ? $existing_info['method_key'] : 'chip';
+						$existing_secret_key = trim( tourmaster_get_option( 'payment', $existing_method_key . '-secret-key', '' ) );
+						$existing_brand_id   = trim( tourmaster_get_option( 'payment', $existing_method_key . '-brand-id', '' ) );
+						$existing_chip       = new Chip_Travel_Tour_API( $existing_secret_key, $existing_brand_id );
+						$cancel_result       = $existing_chip->cancel_payment( $existing_info['id'] );
+						if ( ! is_array( $cancel_result ) || ! empty( $cancel_result['errors'] ) ) {
+							continue;
+						}
+					}
+				}
+
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -859,6 +987,7 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 
 				$ret['status'] = 'success';
 				$ret['url']    = $purchase['checkout_url'];
+				chip_tm_release_lock( $lock );
 
 			}
 		}
@@ -925,6 +1054,13 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 			$tid = preg_replace( '/[^0-9]/', '', $_POST['tid'] );
 			$tid = absint( $tid );
 
+			$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+			if ( '' === $lock ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already being created for this booking. Please try again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
+
 			$secret_key = trim( tourmaster_get_option( 'payment', $method_key . '-secret-key', '' ) );
 			$brand_id   = trim( tourmaster_get_option( 'payment', $method_key . '-brand-id', '' ) );
 
@@ -935,6 +1071,12 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 			$currency_code = strtoupper( tourmaster_get_option( 'general', 'currency-code', 'USD' ) );
 
 			$t_data = apply_filters( 'goodlayers_payment_get_transaction_data', array(), $_POST['tid'], array( 'currency', 'price', 'email' ) );
+
+			if ( chip_tm_has_pending_payment( tourmaster_payment_info_format( json_decode( $booking_data->payment_info, true ), $booking_data->order_status ) ) ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already in progress for this booking. Please wait before trying again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
 
 			$price = '';
 			if ( $t_data['price']['deposit-price'] ) {
@@ -1031,6 +1173,23 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+
+				foreach ( $payment_infos as $existing_info ) {
+					if ( is_array( $existing_info )
+						&& isset( $existing_info['payment_method'], $existing_info['id'] )
+						&& 'CHIP' === $existing_info['payment_method']
+						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+						$existing_method_key = isset( $existing_info['method_key'] ) ? $existing_info['method_key'] : 'chip';
+						$existing_secret_key = trim( tourmaster_get_option( 'payment', $existing_method_key . '-secret-key', '' ) );
+						$existing_brand_id   = trim( tourmaster_get_option( 'payment', $existing_method_key . '-brand-id', '' ) );
+						$existing_chip       = new Chip_Travel_Tour_API( $existing_secret_key, $existing_brand_id );
+						$cancel_result       = $existing_chip->cancel_payment( $existing_info['id'] );
+						if ( ! is_array( $cancel_result ) || ! empty( $cancel_result['errors'] ) ) {
+							continue;
+						}
+					}
+				}
+
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -1044,6 +1203,7 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 
 				$ret['status'] = 'success';
 				$ret['url']    = $purchase['checkout_url'];
+				chip_tm_release_lock( $lock );
 			}
 		}
 
@@ -1075,6 +1235,12 @@ function chip_redirect_status_update() {
 
 	$tid = sanitize_text_field( wp_unslash( $_GET['tid'] ) );
 	$tid = absint( $tid );
+
+	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
 
 	$success_redirect = add_query_arg(
 		array(
@@ -1210,10 +1376,50 @@ function chip_callback_status_update() {
 		exit( 'Invalid signature' );
 	}
 
+	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
+
+	// Re-read under the lock so a concurrent purchase creation cannot be
+	// overwritten by this callback's snapshot.
+	$booking_data = tourmaster_get_booking_data( array( 'id' => $tid ), array( 'single' => true ) );
+	if ( 'online-paid' === $booking_data->order_status ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_infos = json_decode( $booking_data->payment_info, true );
+	if ( empty( $payment_infos ) || ! is_array( $payment_infos ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
+	$payment_info = array();
+	foreach ( $payment_infos as $pinfo ) {
+		if ( ! is_array( $pinfo ) || empty( $pinfo['transaction_id'] ) || empty( $pinfo['payment_method'] ) ) {
+			continue;
+		}
+		if ( absint( $_GET['timestamp'] ) === $pinfo['timestamp'] ) {
+			$payment_info = $pinfo;
+			break;
+		}
+	}
+
+	if ( empty( $payment_info ) ) {
+		chip_tm_release_lock( $lock );
+		exit;
+	}
+
 	$purchase = json_decode( $content, true );
 
-	if ( $purchase['status'] !== 'paid' ) {
+	if ( ! is_array( $purchase ) || empty( $purchase['status'] ) || 'paid' !== $purchase['status'] ) {
 		exit;
+	}
+
+	if ( empty( $payment_info['id'] ) || empty( $purchase['id'] ) || (string) $payment_info['id'] !== (string) $purchase['id'] ) {
+		exit( 'Purchase mismatch' );
 	}
 
 	// Handle callback specifically for webhook data
@@ -1259,6 +1465,8 @@ function chip_callback_status_update() {
 	);
 
 	do_action( 'goodlayers_set_payment_complete', $tid, $new_payment_info );
+
+	chip_tm_release_lock( $lock );
 
 	exit( 'Callback success' );
 }

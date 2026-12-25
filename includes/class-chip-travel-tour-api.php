@@ -123,6 +123,17 @@ class Chip_Travel_Tour_API {
 		return $result;
 	}
 
+	/**
+	 * Cancels a purchase so an abandoned CHIP checkout is no longer payable.
+	 *
+	 * @param string $payment_id Purchase ID.
+	 * @param array  $params     Request body.
+	 * @return array|null
+	 */
+	public function cancel_payment( $payment_id, $params = array() ) {
+		return $this->call( 'POST', "/purchases/{$payment_id}/cancel/", $params );
+	}
+
 	public function refund_payment( $payment_id, $params ) {
 		$result = $this->call( 'POST', "/purchases/{$payment_id}/refund/", $params );
 
