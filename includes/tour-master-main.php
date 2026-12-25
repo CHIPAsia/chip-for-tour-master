@@ -1,5 +1,56 @@
 <?php
 
+if ( ! function_exists( 'chip_tm_has_pending_payment' ) ) {
+	/**
+	 * Whether a booking already has a recent unpaid CHIP payment attempt.
+	 *
+	 * @param mixed $payment_infos Decoded payment_info.
+	 * @return bool
+	 */
+	function chip_tm_has_pending_payment( $payment_infos ) {
+		if ( ! is_array( $payment_infos ) ) {
+			return false;
+		}
+		$cutoff = time() - 900;
+		foreach ( $payment_infos as $payment_info ) {
+			if ( empty( $payment_info['payment_method'] ) || 'CHIP' !== $payment_info['payment_method'] ) {
+				continue;
+			}
+			if ( isset( $payment_info['payment_status'] ) && 'paid' === $payment_info['payment_status'] ) {
+				continue;
+			}
+			if ( ! empty( $payment_info['timestamp'] ) && (int) $payment_info['timestamp'] >= $cutoff ) {
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+if ( ! function_exists( 'chip_tm_remove_stale_pending_payments' ) ) {
+	/**
+	 * Remove unpaid CHIP payment_info entries before appending a new attempt.
+	 *
+	 * @param mixed $payment_infos Decoded payment_info.
+	 * @return array
+	 */
+	function chip_tm_remove_stale_pending_payments( $payment_infos ) {
+		if ( ! is_array( $payment_infos ) ) {
+			return array();
+		}
+		return array_values(
+			array_filter(
+				$payment_infos,
+				function ( $payment_info ) {
+					return ! ( isset( $payment_info['payment_method'], $payment_info['payment_status'] )
+						&& 'CHIP' === $payment_info['payment_method']
+						&& 'paid' !== $payment_info['payment_status'] );
+				}
+			)
+		);
+	}
+}
+
 // add_filter( 'goodlayers_credit_card_payment_gateway_options', 'chip_pg_options' );
 if ( ! function_exists( 'chip_pg_options' ) ) {
 	function chip_pg_options( $options ) {
@@ -750,6 +801,12 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 
 			$t_data = apply_filters( 'goodlayers_payment_get_transaction_data', array(), $_POST['tid'], array( 'currency', 'price', 'email' ) );
 
+			if ( chip_tm_has_pending_payment( json_decode( $booking_data->payment_info, true ) ) ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already in progress for this booking. Please wait before trying again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
+
 			$price = '';
 			if ( $t_data['price']['deposit-price'] ) {
 				$price = $t_data['price']['deposit-price'];
@@ -846,6 +903,7 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+				$payment_infos   = chip_tm_remove_stale_pending_payments( $payment_infos );
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -935,6 +993,12 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 			$currency_code = strtoupper( tourmaster_get_option( 'general', 'currency-code', 'USD' ) );
 
 			$t_data = apply_filters( 'goodlayers_payment_get_transaction_data', array(), $_POST['tid'], array( 'currency', 'price', 'email' ) );
+
+			if ( chip_tm_has_pending_payment( json_decode( $booking_data->payment_info, true ) ) ) {
+				$ret['status']  = 'failed';
+				$ret['message'] = esc_html__( 'A payment is already in progress for this booking. Please wait before trying again.', 'chip-for-tour-master' );
+				die( wp_json_encode( $ret ) );
+			}
 
 			$price = '';
 			if ( $t_data['price']['deposit-price'] ) {
@@ -1031,6 +1095,7 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+				$payment_infos   = chip_tm_remove_stale_pending_payments( $payment_infos );
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -1212,8 +1277,12 @@ function chip_callback_status_update() {
 
 	$purchase = json_decode( $content, true );
 
-	if ( $purchase['status'] !== 'paid' ) {
+	if ( ! is_array( $purchase ) || empty( $purchase['status'] ) || 'paid' !== $purchase['status'] ) {
 		exit;
+	}
+
+	if ( empty( $payment_info['id'] ) || empty( $purchase['id'] ) || (string) $payment_info['id'] !== (string) $purchase['id'] ) {
+		exit( 'Purchase mismatch' );
 	}
 
 	// Handle callback specifically for webhook data
