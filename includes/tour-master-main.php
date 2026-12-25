@@ -71,6 +71,23 @@ if ( ! function_exists( 'chip_tm_acquire_lock' ) ) {
 	}
 }
 
+if ( ! function_exists( 'chip_tm_release_lock' ) ) {
+	/**
+	 * Releases a named lock acquired by chip_tm_acquire_lock().
+	 *
+	 * @param string $name Lock name.
+	 * @return void
+	 */
+	function chip_tm_release_lock( $name ) {
+		if ( '' === (string) $name ) {
+			return;
+		}
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK( %s )', $name ) );
+	}
+}
+
 // add_filter( 'goodlayers_credit_card_payment_gateway_options', 'chip_pg_options' );
 if ( ! function_exists( 'chip_pg_options' ) ) {
 	function chip_pg_options( $options ) {
@@ -930,6 +947,16 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+
+				foreach ( $payment_infos as $existing_info ) {
+					if ( is_array( $existing_info )
+						&& isset( $existing_info['payment_method'], $existing_info['id'] )
+						&& 'CHIP' === $existing_info['payment_method']
+						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+						$chip->cancel_payment( $existing_info['id'] );
+					}
+				}
+
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -943,6 +970,7 @@ if ( ! function_exists( 'chip_create_purchase' ) ) {
 
 				$ret['status'] = 'success';
 				$ret['url']    = $purchase['checkout_url'];
+				chip_tm_release_lock( $lock );
 
 			}
 		}
@@ -1128,6 +1156,16 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 				// get old payment info
 				$payment_infos   = json_decode( $booking_data->payment_info, true );
 				$payment_infos   = tourmaster_payment_info_format( $payment_infos, $booking_data->order_status );
+
+				foreach ( $payment_infos as $existing_info ) {
+					if ( is_array( $existing_info )
+						&& isset( $existing_info['payment_method'], $existing_info['id'] )
+						&& 'CHIP' === $existing_info['payment_method']
+						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+						$chip->cancel_payment( $existing_info['id'] );
+					}
+				}
+
 				$payment_infos[] = $payment_info;
 
 				tourmaster_update_booking_data(
@@ -1141,6 +1179,7 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 
 				$ret['status'] = 'success';
 				$ret['url']    = $purchase['checkout_url'];
+				chip_tm_release_lock( $lock );
 			}
 		}
 
@@ -1172,6 +1211,12 @@ function chip_redirect_status_update() {
 
 	$tid = sanitize_text_field( wp_unslash( $_GET['tid'] ) );
 	$tid = absint( $tid );
+
+	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
 
 	$success_redirect = add_query_arg(
 		array(
@@ -1255,6 +1300,12 @@ function chip_callback_status_update() {
 
 	$tid = sanitize_text_field( wp_unslash( $_GET['tid'] ) );
 	$tid = absint( $tid );
+
+	$lock = chip_tm_acquire_lock( 'tour_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
 
 	$booking_data = tourmaster_get_booking_data( array( 'id' => $tid ), array( 'single' => true ) );
 
@@ -1360,6 +1411,8 @@ function chip_callback_status_update() {
 	);
 
 	do_action( 'goodlayers_set_payment_complete', $tid, $new_payment_info );
+
+	chip_tm_release_lock( $lock );
 
 	exit( 'Callback success' );
 }

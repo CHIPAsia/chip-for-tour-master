@@ -88,7 +88,7 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 			$brand_id   = trim( tourmaster_get_option( 'room_payment', $method_key . '-brand-id', '' ) );
 
 			global $wpdb;
-			$sql           = "SELECT id, contact_info, total_price, payment_info, currency FROM {$wpdb->prefix}tourmaster_room_order ";
+			$sql           = "SELECT id, contact_info, total_price, payment_info, currency, order_status FROM {$wpdb->prefix}tourmaster_room_order ";
 			$sql          .= $wpdb->prepare( 'WHERE id = %d', $tid );
 			$order         = $wpdb->get_row( $sql );
 			$contact_info  = json_decode( $order->contact_info, true );
@@ -208,8 +208,17 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 					'method_key'     => $method_key, // Store the method key for status updates
 				);
 
-				// Keep superseded attempts in payment_info so a late callback or
-				// redirect can still match its timestamp and record the payment.
+				// Cancel superseded unpaid CHIP attempts so they cannot be paid
+				// twice, while keeping their entries for late callbacks.
+				foreach ( $payment_infos as $existing_info ) {
+					if ( is_array( $existing_info )
+						&& isset( $existing_info['payment_method'], $existing_info['id'] )
+						&& 'CHIP' === $existing_info['payment_method']
+						&& ( ! isset( $existing_info['payment_status'] ) || 'paid' !== $existing_info['payment_status'] ) ) {
+						$chip->cancel_payment( $existing_info['id'] );
+					}
+				}
+
 				$payment_infos[] = $payment_info;
 
 				$wpdb->update(
@@ -238,6 +247,8 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 				$ret = ob_get_contents();
 				ob_end_clean();
 
+				chip_tm_release_lock( $lock );
+
 				return $ret;
 		}
 	}
@@ -259,6 +270,12 @@ function chip_redirect_room_status_update() {
 
 	$tid = preg_replace( '/[^0-9]/', '', $_GET['tid'] );
 	$tid = absint( $tid );
+
+	$lock = chip_tm_acquire_lock( 'room_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
 
 	$success_redirect = add_query_arg(
 		array(
@@ -329,6 +346,12 @@ function chip_callback_room_status_update() {
 
 	$tid = preg_replace( '/[^0-9]/', '', $_GET['tid'] );
 	$tid = absint( $tid );
+
+	$lock = chip_tm_acquire_lock( 'room_' . $tid );
+	if ( '' === $lock ) {
+		status_header( 503 );
+		exit( 'Retry' );
+	}
 
 	global $wpdb;
 	$sql   = "SELECT id, contact_info, total_price, payment_info, currency, order_status FROM {$wpdb->prefix}tourmaster_room_order ";
@@ -423,7 +446,8 @@ function chip_callback_room_status_update() {
 	$payment_infos = array_values( $payment_infos );
 
 	$payment_infos[] = $new_payment_info;
-	$order_status    = tourmaster_room_payment_order_status( $order->total_price, $payment_infos, true );
+	$paid_payment_infos = chip_tm_paid_payment_infos( $payment_infos );
+	$order_status    = tourmaster_room_payment_order_status( $order->total_price, $paid_payment_infos, true );
 
 	global $wpdb;
 	$wpdb->update(
@@ -446,6 +470,8 @@ function chip_callback_room_status_update() {
 		tourmaster_room_mail_notification( 'admin-online-payment-made-mail', $tid, '', array( 'custom' => $new_payment_info ) );
 	}
 	tourmaster_room_send_email_invoice( $tid );
+
+	chip_tm_release_lock( $lock );
 
 	exit( 'Callback success' );
 }
@@ -504,7 +530,8 @@ if ( ! function_exists( 'chip_handle_room_status_update' ) ) {
 		$payment_infos = array_values( $payment_infos );
 
 		$payment_infos[] = $new_payment_info;
-		$order_status    = tourmaster_room_payment_order_status( $order->total_price, $payment_infos, true );
+		$paid_payment_infos = chip_tm_paid_payment_infos( $payment_infos );
+		$order_status    = tourmaster_room_payment_order_status( $order->total_price, $paid_payment_infos, true );
 
 		global $wpdb;
 		$wpdb->update(
