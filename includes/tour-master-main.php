@@ -1101,11 +1101,26 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 			} else {
 				$price = round( floatval( $price ) * 100 );
 
+				$process_fee = trim( tourmaster_get_option( 'payment', $method_key . '-processing-fee', 0 ) );
+				$process_fee = absint( wp_unslash( $process_fee ) );
+
 				$chip = new Chip_Travel_Tour_API( $secret_key, $brand_id );
 
-				// Resolve the whitelist so the DuitNow QR group (duitnow_qr/dnqr)
-				// is sent as whatever the merchant actually has, prioritizing dnqr.
-				$payment_method_whitelist = $chip->resolve_duitnow_methods( $payment_method_whitelist, $currency_code, $price );
+				// Resolve the whitelist so the DuitNow QR and Shopee Pay groups
+				// are sent as whatever the merchant actually has, prioritizing
+				// modern keys. Include the processing fee in the amount so method
+				// minimums match the final purchase total.
+				$payment_method_whitelist = $chip->resolve_duitnow_methods(
+					$payment_method_whitelist,
+					$currency_code,
+					$price + round( $process_fee )
+				);
+
+				if ( empty( $payment_method_whitelist ) ) {
+					$ret['status']  = 'failed';
+					$ret['message'] = esc_html__( 'The selected payment method is currently unavailable. Please choose another payment method.', 'chip-for-tour-master' );
+					return $ret;
+				}
 
 				$send_params = array(
 					'success_callback' => add_query_arg(
@@ -1145,9 +1160,6 @@ if ( ! function_exists( 'chip_create_purchase_with_method' ) ) {
 						),
 					),
 				);
-
-				$process_fee = trim( tourmaster_get_option( 'payment', $method_key . '-processing-fee', 0 ) );
-				$process_fee = absint( wp_unslash( $process_fee ) );
 
 				if ( $process_fee > 0 ) {
 					$send_params['purchase']['products'][] = array(

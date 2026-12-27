@@ -139,17 +139,21 @@ class Chip_Travel_Tour_API {
 	 * Steps:
 	 *   1. Short-circuit: if the whitelist intersects neither group, return unchanged
 	 *      (no API call, no group injection).
-	 *   2. Group expansion: any member of a configured group expands to its full group.
-	 *   3. Cache key: brand + currency + amount-bucket (round to 100-sen steps).
+	 *   2. Group expansion: only groups present in the original whitelist expand to
+	 *      their full member list.
+	 *   3. Cache key: brand + secret-key hash + currency + amount-bucket (round to
+	 *      100-sen steps), so test and live keys never share a cached result.
 	 *   4. Try cache. On miss, call /payment_methods/ once and cache the result.
 	 *   5. Fallback: return the expanded whitelist unchanged if the API fails.
-	 *   6. Resolve each group against the available methods with preference:
+	 *   6. Resolve each configured group against the available methods with preference:
 	 *      dnqr beats duitnow_qr; shopee_pay beats razer_shopeepay.
 	 *   7. Build the final whitelist (original non-group entries + resolved groups).
+	 *      If a non-empty whitelist resolves to nothing, return the original
+	 *      restricted whitelist so CHIP does not treat an empty list as allow-all.
 	 *
 	 * @param array  $whitelist Configured payment_method_whitelist.
 	 * @param string $currency  Order currency code (e.g. 'MYR').
-	 * @param int    $amount    Order total in sen (e.g. 12345 = RM 123.45).
+	 * @param int    $amount    Order total in sen including processing fee.
 	 * @return array            Final whitelist to send to CHIP.
 	 */
 	public function resolve_duitnow_methods( $whitelist, $currency, $amount ) {
@@ -181,11 +185,23 @@ class Chip_Travel_Tour_API {
 			return $whitelist;
 		}
 
-		// 2. Group expansion: any configured group member expands to its full group.
-		$expanded = array_values( array_unique( array_merge( $whitelist, $all_members ) ) );
+		// 2. Group expansion: only expand groups that are present in the original
+		// whitelist so fallback never adds methods the customer did not select.
+		$configured_groups = array();
+		$expanded          = $whitelist;
+		foreach ( $groups as $group ) {
+			if ( ! $this->whitelist_has_group( $whitelist, $group['members'] ) ) {
+				continue;
+			}
+			$configured_groups = array_merge( $configured_groups, array( $group ) );
+			$expanded          = array_merge( $expanded, $group['members'] );
+		}
+		$expanded = array_values( array_unique( $expanded ) );
 
-		// 3. Cache key: brand + currency + amount-bucket (round to 100-sen steps).
-		$cache_key = 'chip_pm_' . md5( $this->brand_id . '|' . $currency . '|' . intval( $amount / 100 ) );
+		// 3. Cache key: brand + secret-key hash + currency + amount-bucket. The
+		// secret key determines test/live mode, so it must be part of the key.
+		$secret_hash = hash( 'sha256', (string) $this->secret_key );
+		$cache_key   = 'chip_pm_' . md5( $this->brand_id . '|' . $secret_hash . '|' . $currency . '|' . intval( $amount / 100 ) );
 
 		// 4. Try cache. If hit, use it. If miss, call /payment_methods/ once.
 		$available = get_transient( $cache_key );
@@ -203,11 +219,7 @@ class Chip_Travel_Tour_API {
 
 		// 6. Resolve each configured group against the available methods with preference.
 		$resolved_groups = array();
-		foreach ( $groups as $group ) {
-			if ( ! $this->whitelist_has_group( $whitelist, $group['members'] ) ) {
-				continue;
-			}
-
+		foreach ( $configured_groups as $group ) {
 			// Intersect: keep only group members the merchant actually has.
 			$resolved = array_values( array_intersect( $group['members'], $available ) );
 
@@ -222,6 +234,12 @@ class Chip_Travel_Tour_API {
 		// 7. Build final whitelist: original entries (with group members stripped) + resolved groups.
 		$final = array_values( array_diff( $expanded, $all_members ) );
 		$final = array_merge( $final, $resolved_groups );
+
+		// Never return an empty whitelist for a non-empty configured one; CHIP treats
+		// an empty whitelist as allowing every payment method.
+		if ( empty( $final ) && ! empty( $whitelist ) ) {
+			return $whitelist;
+		}
 
 		return $final;
 	}

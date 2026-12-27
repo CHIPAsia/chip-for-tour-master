@@ -176,18 +176,29 @@ if ( ! function_exists( 'chip_create_purchase_room_with_method' ) ) {
 				),
 			);
 
+			$process_fee = trim( tourmaster_get_option( 'room_payment', $method_key . '-processing-fee', 0 ) );
+			$process_fee = absint( wp_unslash( $process_fee ) );
+
 			// Add payment method whitelist if specified
 			if ( ! empty( $payment_method_whitelist ) ) {
 				// Resolve the whitelist so the DuitNow QR (duitnow_qr/dnqr) and
 				// Shopee Pay (shopee_pay/razer_shopeepay) groups are sent as
 				// whatever the merchant actually has, prioritizing modern keys.
-				$payment_method_whitelist = $chip->resolve_duitnow_methods( $payment_method_whitelist, $currency_code, $price );
+				// Include the processing fee in the amount so method minimums
+				// match the final purchase total.
+				$payment_method_whitelist = $chip->resolve_duitnow_methods(
+					$payment_method_whitelist,
+					$currency_code,
+					$price + round( $process_fee )
+				);
+
+				if ( empty( $payment_method_whitelist ) ) {
+					chip_tm_release_lock( $lock );
+					return esc_html__( 'The selected payment method is currently unavailable. Please choose another payment method.', 'chip-for-tour-master' );
+				}
 
 				$send_params['payment_method_whitelist'] = $payment_method_whitelist;
 			}
-
-			$process_fee = trim( tourmaster_get_option( 'room_payment', $method_key . '-processing-fee', 0 ) );
-			$process_fee = absint( wp_unslash( $process_fee ) );
 
 			if ( $process_fee > 0 ) {
 				$send_params['purchase']['products'][] = array(
