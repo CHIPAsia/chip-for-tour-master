@@ -1,5 +1,11 @@
 == Changelog ==
 
+= 1.2.0 - 2026-12-27 =
+* New - DuitNow QR group support: `duitnow_qr` and `dnqr` resolve against the merchant's live `/payment_methods/`, preferring `dnqr`.
+* New - Shopee Pay group support: `shopee_pay` replaces `razer_shopeepay` in e-wallet checkouts; group resolution prefers `shopee_pay` with legacy fallback.
+* Fixed - Group fallback only expands groups present in the configured whitelist; restricted whitelists that resolve empty return the original limitation instead of allowing every method.
+* Fixed - Availability lookup now uses the total including processing fee, and cache keys include a secret-key hash so test and live results do not mix.
+
 = 1.1.1 - 2026-12-25 =
 * Security - Bind signed callbacks to the stored purchase id and reject mismatched purchases.
 * Security - Serialize booking and room checkout/callback updates with per-order locks, and cancel superseded attempts with their own credentials.
